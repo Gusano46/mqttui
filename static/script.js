@@ -6,6 +6,20 @@ let edges;
 let topicFilter = 'all';
 let messageCount = 0;
 let pinnedNodes = new Set();
+const MAX_GRAPH_NODES = 150;
+const edgePulseTimers = new Map();
+const nodePulseTimers = new Map();
+const nodeMetaMap = new Map();
+const brokerSessionMeta = {
+    totalMessages: 0,
+    lastTimestamp: null,
+    lastBrokerName: null,
+    lastRate: 0,
+};
+let inspectedNodeId = null;
+let inspectorRawMode = false;
+let inspectorAgeInterval = null;
+let debugBarInterval = null;
 
 // ============================================================
 // Alpine.js global store for shared state
@@ -35,7 +49,6 @@ function mqttuiApp() {
             initChart();
             initNetwork();
             setInterval(updateChart, 1000);
-            setInterval(updateStats, 5000);
             initDebugBar();
             trackClientPerformance();
 
@@ -45,6 +58,20 @@ function mqttuiApp() {
 
             // Setup advanced search UI
             setupAdvancedSearchHandlers();
+
+            // Track Socket.IO connection state
+            socket.on('connect', () => {
+                if (window.Alpine && Alpine.store('mqtt')) {
+                    Alpine.store('mqtt').connected = true;
+                }
+                if (inspectedNodeId === 'broker') renderNodeInspector();
+            });
+            socket.on('disconnect', () => {
+                if (window.Alpine && Alpine.store('mqtt')) {
+                    Alpine.store('mqtt').connected = false;
+                }
+                if (inspectedNodeId === 'broker') renderNodeInspector();
+            });
 
             // Handle batch messages from server (100ms batched)
             socket.on('mqtt_messages_batch', (batch) => {
@@ -67,6 +94,13 @@ function mqttuiApp() {
                 updateTopicFilter(data.topic);
             });
         },
+        setTab(tab) {
+            this.activeTab = tab;
+            window.dispatchEvent(new CustomEvent('tab-changed', { detail: tab }));
+            if (tab === 'dashboard') {
+                requestAnimationFrame(() => resizeNetworkCanvas());
+            }
+        },
         toggleSidebar() {
             this.sidebarOpen = !this.sidebarOpen;
             // Toggle body class for CSS max-width adjustment
@@ -75,6 +109,9 @@ function mqttuiApp() {
             } else {
                 document.body.classList.add('sidebar-hidden');
             }
+            // Keep vis-network canvas strictly within its container after layout transition
+            requestAnimationFrame(() => resizeNetworkCanvas());
+            setTimeout(() => resizeNetworkCanvas(), 320);
         },
     };
 }
@@ -160,7 +197,8 @@ function messageListComponent() {
             catch { return payload; }
         },
         formatTime(ts) {
-            return new Date(ts).toLocaleTimeString();
+            const d = parseUtcTimestamp(ts);
+            return d ? d.toLocaleTimeString() : '';
         },
     };
 }
@@ -298,44 +336,112 @@ function updateChart() {
         messageChart.data.datasets[0].data.shift();
     }
 
-    // Update the big rate number
+    // Update the big rate number and broker inspector rate
+    brokerSessionMeta.lastRate = messageCount;
     const rateDisplay = document.getElementById('rate-display');
     if (rateDisplay) rateDisplay.textContent = messageCount;
 
     messageChart.update('none'); // skip animation for smoother feel at 1s interval
     messageCount = 0;
+
+    if (inspectedNodeId === 'broker') {
+        updateInspectorLiveTimers();
+    }
 }
 
 // ============================================================
-// Vis.js network (kept as-is per plan)
+// Vis.js network
 // ============================================================
+const NETWORK_PHYSICS_OPTIONS = {
+    enabled: true,
+    stabilization: {
+        enabled: true,
+        iterations: 150,
+        updateInterval: 25,
+        fit: false
+    },
+    barnesHut: {
+        gravitationalConstant: -8000,
+        centralGravity: 0.3,
+        springLength: 200,
+        springConstant: 0.04,
+        damping: 0.09,
+        avoidOverlap: 0.1
+    }
+};
+
+function createBrokerNode() {
+    return {
+        id: 'broker',
+        label: 'MQTT Broker',
+        shape: 'hexagon',
+        color: '#FFA500',
+        originalColor: '#FFA500',
+        size: 30,
+        baseSize: 30
+    };
+}
+
+function resizeNetworkCanvas() {
+    if (!network) return;
+    network.setSize('100%', '100%');
+    network.redraw();
+}
+
+function safeFitNetwork(animate = true) {
+    if (!network || !nodes) return;
+    if (window.autoFitTimeout) {
+        clearTimeout(window.autoFitTimeout);
+        window.autoFitTimeout = null;
+    }
+
+    const animOpts = animate ? { duration: 500, easingFunction: 'easeInOutQuad' } : false;
+
+    // Avoid vis-network division-by-zero / Infinity scale when fitting <= 1 node
+    if (nodes.length <= 1) {
+        network.moveTo({
+            position: { x: 0, y: 0 },
+            scale: 1.0,
+            animation: animOpts
+        });
+    } else {
+        network.fit({
+            animation: animOpts
+        });
+    }
+}
+
+function togglePinNode(nodeId) {
+    const node = nodes.get(nodeId);
+    if (!node) return;
+    if (pinnedNodes.has(nodeId)) {
+        pinnedNodes.delete(nodeId);
+        nodes.update({
+            id: nodeId,
+            fixed: { x: false, y: false },
+            color: node.originalColor || (nodeId === 'broker' ? '#FFA500' : '#97C2FC')
+        });
+    } else {
+        pinnedNodes.add(nodeId);
+        nodes.update({
+            id: nodeId,
+            fixed: { x: true, y: true },
+            originalColor: node.originalColor || node.color || (nodeId === 'broker' ? '#FFA500' : '#97C2FC'),
+            color: '#FF6B6B'
+        });
+    }
+}
+
 function initNetwork() {
     if (network) return; // Already initialized
-    nodes = new vis.DataSet([
-        { id: 'broker', label: 'MQTT Broker', shape: 'hexagon', color: '#FFA500', size: 30 }
-    ]);
+    nodes = new vis.DataSet([createBrokerNode()]);
     edges = new vis.DataSet();
 
     const container = document.getElementById('network-visualization');
+    if (!container) return;
     const data = { nodes, edges };
     const options = {
-        physics: {
-            enabled: true,
-            stabilization: {
-                enabled: true,
-                iterations: 150,
-                updateInterval: 25,
-                fit: true
-            },
-            barnesHut: {
-                gravitationalConstant: -8000,
-                centralGravity: 0.3,
-                springLength: 200,
-                springConstant: 0.04,
-                damping: 0.09,
-                avoidOverlap: 0.1
-            }
-        },
+        physics: NETWORK_PHYSICS_OPTIONS,
         nodes: {
             font: { color: '#FFFFFF', size: 14 },
             borderWidth: 2,
@@ -361,32 +467,24 @@ function initNetwork() {
 
     network = new vis.Network(container, data, options);
 
-    // Auto-fit network after stabilization
+    // Auto-fit network safely after stabilization
     network.on('stabilizationIterationsDone', function() {
-        network.fit({
-            animation: { duration: 1000, easingFunction: 'easeInOutQuad' }
-        });
+        safeFitNetwork(true);
+    });
+
+    // Single click: inspect node or close inspector on empty background
+    network.on('click', function(params) {
+        if (params.nodes.length > 0) {
+            openNodeInspector(params.nodes[0]);
+        } else {
+            closeNodeInspector();
+        }
     });
 
     // Double-click to pin/unpin nodes
     network.on('doubleClick', function(params) {
         if (params.nodes.length > 0) {
-            const nodeId = params.nodes[0];
-            if (pinnedNodes.has(nodeId)) {
-                pinnedNodes.delete(nodeId);
-                nodes.update({
-                    id: nodeId,
-                    fixed: false,
-                    color: nodes.get(nodeId).color || '#97C2FC'
-                });
-            } else {
-                pinnedNodes.add(nodeId);
-                nodes.update({
-                    id: nodeId,
-                    fixed: true,
-                    color: '#FF6B6B'
-                });
-            }
+            togglePinNode(params.nodes[0]);
         }
     });
 
@@ -395,25 +493,11 @@ function initNetwork() {
         params.event.preventDefault();
         if (params.nodes.length > 0) {
             const nodeId = params.nodes[0];
-            const isPinned = pinnedNodes.has(nodeId);
-            const action = isPinned ? 'Unpin' : 'Pin';
-
-            if (confirm(`${action} node "${nodes.get(nodeId).label}"?`)) {
-                if (isPinned) {
-                    pinnedNodes.delete(nodeId);
-                    nodes.update({
-                        id: nodeId,
-                        fixed: false,
-                        color: nodes.get(nodeId).color || '#97C2FC'
-                    });
-                } else {
-                    pinnedNodes.add(nodeId);
-                    nodes.update({
-                        id: nodeId,
-                        fixed: true,
-                        color: '#FF6B6B'
-                    });
-                }
+            const node = nodes.get(nodeId);
+            if (!node) return;
+            const action = pinnedNodes.has(nodeId) ? 'Unpin' : 'Pin';
+            if (confirm(`${action} node "${node.label}"?`)) {
+                togglePinNode(nodeId);
             }
         }
     });
@@ -421,58 +505,665 @@ function initNetwork() {
 
 function updateNetwork(message) {
     if (!nodes || !edges || !network) {
-        console.error('Network not initialized');
         return;
     }
 
-    const topicParts = message.topic.split('/');
-    let parentId = 'broker';
+    const topicParts = message.topic.split('/').filter(p => p.length > 0);
+    if (topicParts.length === 0) return;
 
-    topicParts.forEach((part, index) => {
+    let parentId = 'broker';
+    let addedNewNode = false;
+    const pathEdgeIds = [];
+
+    for (let index = 0; index < topicParts.length; index++) {
+        const part = topicParts[index];
         const nodeId = topicParts.slice(0, index + 1).join('/');
         if (!nodes.get(nodeId)) {
+            if (nodes.length >= MAX_GRAPH_NODES) {
+                break;
+            }
+            const color = getRandomColor();
+            const baseSize = Math.max(10, 20 - index * 2);
             nodes.add({
                 id: nodeId,
                 label: part,
-                color: getRandomColor(),
+                color: color,
+                originalColor: color,
                 shape: 'dot',
-                size: 20 - index * 2
+                size: baseSize,
+                baseSize: baseSize
             });
-
-            clearTimeout(window.autoFitTimeout);
-            window.autoFitTimeout = setTimeout(() => {
-                if (network) {
-                    network.fit({
-                        animation: { duration: 800, easingFunction: 'easeInOutQuad' }
-                    });
-                }
-            }, 2000);
+            addedNewNode = true;
         }
         if (parentId !== nodeId) {
             const edgeId = `${parentId}-${nodeId}`;
             if (!edges.get(edgeId)) {
                 edges.add({ id: edgeId, from: parentId, to: nodeId });
             }
+            pathEdgeIds.push(edgeId);
         }
         parentId = nodeId;
-    });
+    }
 
-    // Animate message flow
-    const edgeIds = edges.getIds();
-    edgeIds.forEach(edgeId => {
+    if (addedNewNode) {
+        clearTimeout(window.autoFitTimeout);
+        window.autoFitTimeout = setTimeout(() => {
+            safeFitNetwork(true);
+        }, 1200);
+    }
+
+    // Animate only the edges along this message's topic path
+    pathEdgeIds.forEach(edgeId => {
+        if (!edges.get(edgeId)) return;
         edges.update({ id: edgeId, color: { color: '#00ff00' }, width: 4 });
-        setTimeout(() => {
-            edges.update({ id: edgeId, color: { inherit: 'from' }, width: 2 });
-        }, 1000);
+        if (edgePulseTimers.has(edgeId)) {
+            clearTimeout(edgePulseTimers.get(edgeId));
+        }
+        edgePulseTimers.set(edgeId, setTimeout(() => {
+            edgePulseTimers.delete(edgeId);
+            if (edges && edges.get(edgeId)) {
+                edges.update({ id: edgeId, color: { inherit: 'from' }, width: 2 });
+            }
+        }, 800));
     });
 
-    // Pulse the final topic node
-    const finalNodeId = topicParts.join('/');
+    // Pulse the final topic node without permanently accumulating size
+    const finalNodeId = parentId;
     const finalNode = nodes.get(finalNodeId);
-    nodes.update({ id: finalNodeId, size: finalNode.size + 5 });
-    setTimeout(() => {
-        nodes.update({ id: finalNodeId, size: finalNode.size });
-    }, 1000);
+    if (finalNode && finalNodeId !== 'broker') {
+        const baseSize = finalNode.baseSize || finalNode.size || 14;
+        nodes.update({ id: finalNodeId, size: baseSize + 5 });
+        if (nodePulseTimers.has(finalNodeId)) {
+            clearTimeout(nodePulseTimers.get(finalNodeId));
+        }
+        nodePulseTimers.set(finalNodeId, setTimeout(() => {
+            nodePulseTimers.delete(finalNodeId);
+            if (nodes && nodes.get(finalNodeId)) {
+                nodes.update({ id: finalNodeId, size: baseSize });
+            }
+        }, 800));
+    }
+
+    // Record client-side metadata for the Node Inspector (0 backend queries)
+    recordNodeMetadata(message, topicParts);
+}
+
+function clearNetworkGraph() {
+    if (!network || !nodes || !edges) return;
+
+    if (window.autoFitTimeout) {
+        clearTimeout(window.autoFitTimeout);
+        window.autoFitTimeout = null;
+    }
+    edgePulseTimers.forEach(t => clearTimeout(t));
+    edgePulseTimers.clear();
+    nodePulseTimers.forEach(t => clearTimeout(t));
+    nodePulseTimers.clear();
+
+    network.stopSimulation();
+    network.unselectAll();
+    pinnedNodes.clear();
+
+    // Clear in-memory Node Inspector cache and close panel
+    nodeMetaMap.clear();
+    brokerSessionMeta.totalMessages = 0;
+    brokerSessionMeta.lastTimestamp = null;
+    brokerSessionMeta.lastBrokerName = null;
+    closeNodeInspector();
+
+    edges.clear();
+    nodes.clear();
+    nodes.add(createBrokerNode());
+
+    safeFitNetwork(false);
+}
+
+// ============================================================
+// Client-side Node Inspector (100% in-memory, 0 backend queries)
+// ============================================================
+function escapeHtml(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function isPlainObject(val) {
+    return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function tryParseJsonObject(payload) {
+    if (isPlainObject(payload)) return payload;
+    if (typeof payload !== 'string') return null;
+    const trimmed = payload.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+        const parsed = JSON.parse(trimmed);
+        return isPlainObject(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+function extractDeviceId(parsed) {
+    if (!parsed) return null;
+    if (parsed.device_id != null && String(parsed.device_id).trim() !== '') {
+        return String(parsed.device_id);
+    }
+    if (parsed.deviceId != null && String(parsed.deviceId).trim() !== '') {
+        return String(parsed.deviceId);
+    }
+    if (isPlainObject(parsed.device) && parsed.device.id != null && String(parsed.device.id).trim() !== '') {
+        return String(parsed.device.id);
+    }
+    return null;
+}
+
+function parseUtcTimestamp(ts) {
+    if (!ts) return null;
+    if (ts instanceof Date) return isNaN(ts.getTime()) ? null : ts;
+    if (typeof ts === 'number') {
+        const d = new Date(ts);
+        return isNaN(d.getTime()) ? null : d;
+    }
+    let normalized = String(ts).trim();
+    if (!normalized) return null;
+    // Normalize SQLite "YYYY-MM-DD HH:MM:SS" space separator to ISO "T"
+    if (/^\d{4}-\d{2}-\d{2} /.test(normalized)) {
+        normalized = normalized.slice(0, 10) + 'T' + normalized.slice(11);
+    }
+    // Treat naive timestamps (without Z or ±HH:MM offset) as UTC
+    if (!/([Zz]|[+-]\d{2}:?\d{2})$/.test(normalized)) {
+        normalized += 'Z';
+    }
+    const d = new Date(normalized);
+    return isNaN(d.getTime()) ? null : d;
+}
+
+function formatRelativeAge(ts) {
+    const d = parseUtcTimestamp(ts);
+    if (!d) return 'sin datos';
+    const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+    if (diffSec < 2) return 'ahora';
+    if (diffSec < 60) return `hace ${diffSec}s`;
+    const mins = Math.floor(diffSec / 60);
+    const secs = diffSec % 60;
+    if (mins < 60) return secs > 0 ? `hace ${mins}m ${secs}s` : `hace ${mins}m`;
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    if (hours < 24) return remMins > 0 ? `hace ${hours}h ${remMins}m` : `hace ${hours}h`;
+    const days = Math.floor(hours / 24);
+    return `hace ${days}d`;
+}
+
+function formatTimeWithAge(ts) {
+    const d = parseUtcTimestamp(ts);
+    if (!d) return 'Sin datos';
+    return `${d.toLocaleTimeString()} (${formatRelativeAge(d)})`;
+}
+
+function formatCellValue(val) {
+    if (val === null || val === undefined) return 'null';
+    if (typeof val === 'object') {
+        try {
+            return JSON.stringify(val);
+        } catch {
+            return String(val);
+        }
+    }
+    return String(val);
+}
+
+function recordNodeMetadata(message, topicParts) {
+    const ts = message.timestamp || new Date().toISOString();
+    const brokerLabel = message.broker_name || (message.broker_id != null ? `Broker #${message.broker_id}` : null);
+    const fullTopic = topicParts.join('/');
+
+    brokerSessionMeta.totalMessages += 1;
+    brokerSessionMeta.lastTimestamp = ts;
+    if (brokerLabel) brokerSessionMeta.lastBrokerName = brokerLabel;
+
+    const parsedJson = tryParseJsonObject(message.payload);
+    const deviceId = extractDeviceId(parsedJson);
+
+    for (let index = 0; index < topicParts.length; index++) {
+        const nodeId = topicParts.slice(0, index + 1).join('/');
+        // Respect the 150-node graph cap: only track nodes present in the graph
+        if (!nodes || !nodes.get(nodeId)) {
+            break;
+        }
+        let entry = nodeMetaMap.get(nodeId);
+        if (!entry) {
+            if (nodeMetaMap.size >= MAX_GRAPH_NODES) {
+                break;
+            }
+            entry = {
+                id: nodeId,
+                label: topicParts[index],
+                isLeaf: false,
+                count: 0,
+                lastTimestamp: null,
+                lastPayload: null,
+                parsedJson: null,
+                deviceId: null,
+                brokerName: null,
+                retain: false,
+            };
+            nodeMetaMap.set(nodeId, entry);
+        }
+
+        entry.count += 1;
+        entry.lastTimestamp = ts;
+        if (brokerLabel) entry.brokerName = brokerLabel;
+
+        if (index === topicParts.length - 1) {
+            entry.isLeaf = true;
+            entry.lastPayload = message.payload;
+            entry.parsedJson = parsedJson;
+            entry.deviceId = deviceId;
+            entry.retain = Boolean(message.retain);
+        }
+    }
+
+    // Live-update inspector if open and affected by this message
+    if (inspectedNodeId) {
+        const affectsInspected = (
+            inspectedNodeId === 'broker' ||
+            inspectedNodeId === fullTopic ||
+            fullTopic.startsWith(`${inspectedNodeId}/`)
+        );
+        if (affectsInspected) {
+            renderNodeInspector();
+        }
+    }
+}
+
+function getSubtreeLeafEntries(prefixId) {
+    const prefix = `${prefixId}/`;
+    const leaves = [];
+    nodeMetaMap.forEach((entry, key) => {
+        if (entry.isLeaf && key.startsWith(prefix)) {
+            leaves.push(entry);
+        }
+    });
+    leaves.sort((a, b) => {
+        const da = parseUtcTimestamp(a.lastTimestamp);
+        const db = parseUtcTimestamp(b.lastTimestamp);
+        return (db ? db.getTime() : 0) - (da ? da.getTime() : 0);
+    });
+    return leaves;
+}
+
+function getAllLeafEntries() {
+    const leaves = [];
+    nodeMetaMap.forEach((entry) => {
+        if (entry.isLeaf) leaves.push(entry);
+    });
+    return leaves;
+}
+
+function detectNodeKind(nodeId) {
+    if (nodeId === 'broker') return 'broker';
+    const subtreeLeaves = getSubtreeLeafEntries(nodeId);
+    if (subtreeLeaves.length > 0) return 'branch';
+    if (edges && edges.get({ filter: e => e.from === nodeId }).length > 0) {
+        return 'branch';
+    }
+    return 'leaf';
+}
+
+function openNodeInspector(nodeId) {
+    const panel = document.getElementById('node-inspector');
+    if (!panel) return;
+    if (inspectedNodeId !== nodeId) {
+        inspectorRawMode = false;
+    }
+    inspectedNodeId = nodeId;
+    panel.classList.remove('hidden');
+    renderNodeInspector();
+
+    if (!inspectorAgeInterval) {
+        inspectorAgeInterval = setInterval(() => {
+            if (inspectedNodeId) {
+                updateInspectorLiveTimers();
+            }
+        }, 1000);
+    }
+}
+
+function updateInspectorLiveTimers() {
+    const bodyEl = document.getElementById('node-inspector-body');
+    if (!bodyEl) return;
+    bodyEl.querySelectorAll('[data-live-ts]').forEach(el => {
+        const ts = el.dataset.liveTs;
+        const mode = el.dataset.liveMode || 'full';
+        el.textContent = mode === 'age' ? formatRelativeAge(ts) : formatTimeWithAge(ts);
+    });
+    const rateEl = bodyEl.querySelector('[data-live-rate]');
+    if (rateEl) {
+        rateEl.textContent = `${brokerSessionMeta.lastRate} msg/s`;
+    }
+}
+
+function closeNodeInspector() {
+    const panel = document.getElementById('node-inspector');
+    if (panel) panel.classList.add('hidden');
+    inspectedNodeId = null;
+    if (inspectorAgeInterval) {
+        clearInterval(inspectorAgeInterval);
+        inspectorAgeInterval = null;
+    }
+}
+
+function copyTextToClipboard(text, buttonEl) {
+    const onDone = () => {
+        if (!buttonEl) return;
+        const original = buttonEl.textContent;
+        buttonEl.textContent = 'Copiado';
+        setTimeout(() => {
+            if (buttonEl.isConnected) buttonEl.textContent = original;
+        }, 1200);
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(onDone).catch(() => {
+            fallbackCopyText(text);
+            onDone();
+        });
+    } else {
+        fallbackCopyText(text);
+        onDone();
+    }
+}
+
+function fallbackCopyText(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch { /* ignore */ }
+    document.body.removeChild(ta);
+}
+
+function filterMessagesByTopic(topic) {
+    updateTopicFilter(topic);
+    const topicFilterEl = document.getElementById('topic-filter');
+    if (topicFilterEl) {
+        topicFilterEl.value = topic;
+    }
+    topicFilter = topic;
+    if (window.Alpine && Alpine.store('mqtt')) {
+        Alpine.store('mqtt').selectedTopic = topic;
+    }
+    loadFilteredMessages();
+
+    // If viewing in fullscreen, exit so the user immediately sees the Messages list
+    if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+    }
+}
+
+function renderNodeInspector() {
+    if (!inspectedNodeId) return;
+    const badgeEl = document.getElementById('node-inspector-badge');
+    const titleEl = document.getElementById('node-inspector-title');
+    const bodyEl = document.getElementById('node-inspector-body');
+    if (!badgeEl || !titleEl || !bodyEl) return;
+
+    const kind = detectNodeKind(inspectedNodeId);
+    const prevBodyScroll = bodyEl.scrollTop;
+    const prevLeafScroll = bodyEl.querySelector('.ni-leaf-list')?.scrollTop || 0;
+    const prevPreScroll = bodyEl.querySelector('.ni-pre')?.scrollTop || 0;
+
+    if (kind === 'broker') {
+        const isConnected = Boolean((window.Alpine && Alpine.store('mqtt')?.connected) || socket.connected);
+        const activeTopicsCount = getAllLeafEntries().length;
+        const statusHtml = isConnected
+            ? '<span class="ni-status-dot ni-status-online"></span>Conectado'
+            : '<span class="ni-status-dot ni-status-offline"></span>Desconectado';
+
+        badgeEl.className = 'node-inspector-badge badge-broker';
+        badgeEl.textContent = 'Broker';
+        titleEl.textContent = brokerSessionMeta.lastBrokerName
+            ? `MQTT Broker (${brokerSessionMeta.lastBrokerName})`
+            : 'MQTT Broker';
+
+        bodyEl.innerHTML = `
+            <div class="ni-grid">
+                <div class="ni-stat">
+                    <div class="ni-stat-label">Estado</div>
+                    <div class="ni-stat-value">${statusHtml}</div>
+                </div>
+                <div class="ni-stat">
+                    <div class="ni-stat-label">Tasa</div>
+                    <div class="ni-stat-value" data-live-rate="1">${escapeHtml(brokerSessionMeta.lastRate)} msg/s</div>
+                </div>
+                <div class="ni-stat">
+                    <div class="ni-stat-label">Tópicos activos</div>
+                    <div class="ni-stat-value">${escapeHtml(activeTopicsCount)}</div>
+                </div>
+                <div class="ni-stat">
+                    <div class="ni-stat-label">Mensajes sesión</div>
+                    <div class="ni-stat-value">${escapeHtml(brokerSessionMeta.totalMessages)}</div>
+                </div>
+            </div>
+            <div class="ni-stat">
+                <div class="ni-stat-label">Último mensaje</div>
+                <div class="ni-stat-value" data-live-ts="${escapeHtml(brokerSessionMeta.lastTimestamp || '')}" data-live-mode="full">${escapeHtml(formatTimeWithAge(brokerSessionMeta.lastTimestamp))}</div>
+            </div>
+        `;
+        bodyEl.scrollTop = prevBodyScroll;
+        return;
+    }
+
+    if (kind === 'branch') {
+        const meta = nodeMetaMap.get(inspectedNodeId);
+        const leaves = getSubtreeLeafEntries(inspectedNodeId);
+        const deviceIds = new Set();
+        let totalMessages = meta ? meta.count : 0;
+        let latestTs = meta ? meta.lastTimestamp : null;
+
+        if (!meta) {
+            totalMessages = leaves.reduce((sum, l) => sum + (l.count || 0), 0);
+        }
+        leaves.forEach(l => {
+            if (l.deviceId) deviceIds.add(l.deviceId);
+            const ld = parseUtcTimestamp(l.lastTimestamp);
+            const cd = parseUtcTimestamp(latestTs);
+            if (ld && (!cd || ld.getTime() > cd.getTime())) {
+                latestTs = l.lastTimestamp;
+            }
+        });
+
+        const prefixDisplay = `${inspectedNodeId}/#`;
+        badgeEl.className = 'node-inspector-badge badge-branch';
+        badgeEl.textContent = 'Rama';
+        titleEl.textContent = prefixDisplay;
+
+        const leafItemsHtml = leaves.length > 0
+            ? leaves.map(leaf => `
+                <button type="button" class="ni-leaf-item" data-action="inspect-leaf" data-topic="${escapeHtml(leaf.id)}">
+                    <span class="truncate">${escapeHtml(leaf.id)}</span>
+                    <span class="ni-leaf-count">${escapeHtml(leaf.count)}</span>
+                </button>
+            `).join('')
+            : '<div class="text-xs text-gray-400">Sin tópicos hoja activos aún.</div>';
+
+        bodyEl.innerHTML = `
+            <div class="ni-topic-box">
+                <span class="ni-topic-text">${escapeHtml(prefixDisplay)}</span>
+                <button type="button" class="ni-btn" data-action="copy-text" data-copy="${escapeHtml(prefixDisplay)}">Copiar</button>
+            </div>
+            <div class="ni-grid">
+                <div class="ni-stat">
+                    <div class="ni-stat-label">Tópicos hoja</div>
+                    <div class="ni-stat-value">${escapeHtml(leaves.length)}</div>
+                </div>
+                <div class="ni-stat">
+                    <div class="ni-stat-label">device_id únicos</div>
+                    <div class="ni-stat-value">${escapeHtml(deviceIds.size)}</div>
+                </div>
+                <div class="ni-stat">
+                    <div class="ni-stat-label">Mensajes rama</div>
+                    <div class="ni-stat-value">${escapeHtml(totalMessages)}</div>
+                </div>
+                <div class="ni-stat">
+                    <div class="ni-stat-label">Último dato</div>
+                    <div class="ni-stat-value" data-live-ts="${escapeHtml(latestTs || '')}" data-live-mode="age">${escapeHtml(formatRelativeAge(latestTs))}</div>
+                </div>
+            </div>
+            <div>
+                <div class="ni-section-header">
+                    <span class="ni-section-title">Tópicos hoja activos (${escapeHtml(leaves.length)})</span>
+                </div>
+                <div class="ni-leaf-list">${leafItemsHtml}</div>
+            </div>
+        `;
+        bodyEl.scrollTop = prevBodyScroll;
+        const leafListEl = bodyEl.querySelector('.ni-leaf-list');
+        if (leafListEl) leafListEl.scrollTop = prevLeafScroll;
+        return;
+    }
+
+    // Leaf (terminal topic)
+    const meta = nodeMetaMap.get(inspectedNodeId) || {
+        id: inspectedNodeId,
+        label: inspectedNodeId.split('/').pop(),
+        count: 0,
+        lastTimestamp: null,
+        lastPayload: null,
+        parsedJson: null,
+        deviceId: null,
+        brokerName: null,
+        retain: false,
+    };
+
+    badgeEl.className = 'node-inspector-badge badge-leaf';
+    badgeEl.textContent = 'Tópico';
+    titleEl.textContent = meta.label || inspectedNodeId;
+
+    const metaStats = [
+        `<div class="ni-stat"><div class="ni-stat-label">Mensajes</div><div class="ni-stat-value">${escapeHtml(meta.count)}</div></div>`,
+        `<div class="ni-stat"><div class="ni-stat-label">Broker</div><div class="ni-stat-value">${escapeHtml(meta.brokerName || 'N/A')}</div></div>`,
+    ];
+    if (meta.deviceId) {
+        metaStats.push(`<div class="ni-stat"><div class="ni-stat-label">device_id</div><div class="ni-stat-value">${escapeHtml(meta.deviceId)}</div></div>`);
+    }
+    metaStats.push(`<div class="ni-stat"><div class="ni-stat-label">Último dato</div><div class="ni-stat-value" data-live-ts="${escapeHtml(meta.lastTimestamp || '')}" data-live-mode="full">${escapeHtml(formatTimeWithAge(meta.lastTimestamp))}</div></div>`);
+
+    let payloadSectionHtml = '';
+    if (meta.parsedJson) {
+        const hasTelemetry = isPlainObject(meta.parsedJson.telemetry);
+        const tableSource = hasTelemetry ? meta.parsedJson.telemetry : meta.parsedJson;
+        const sectionLabel = hasTelemetry ? 'Telemetry' : 'Payload JSON';
+        const toggleLabel = inspectorRawMode ? 'Tabla' : 'JSON crudo';
+
+        let payloadBodyHtml;
+        if (inspectorRawMode) {
+            payloadBodyHtml = `<pre class="ni-pre">${escapeHtml(JSON.stringify(meta.parsedJson, null, 2))}</pre>`;
+        } else {
+            const entries = Object.entries(tableSource);
+            if (entries.length > 0) {
+                const rowsHtml = entries.map(([k, v]) => `
+                    <tr>
+                        <th>${escapeHtml(k)}</th>
+                        <td>${escapeHtml(formatCellValue(v))}</td>
+                    </tr>
+                `).join('');
+                payloadBodyHtml = `<table class="ni-kv-table"><tbody>${rowsHtml}</tbody></table>`;
+            } else {
+                payloadBodyHtml = '<div class="text-xs text-gray-400">Objeto JSON vacío ({})</div>';
+            }
+        }
+
+        payloadSectionHtml = `
+            <div>
+                <div class="ni-section-header">
+                    <span class="ni-section-title">${escapeHtml(sectionLabel)}</span>
+                    <button type="button" class="ni-btn" data-action="toggle-raw">${escapeHtml(toggleLabel)}</button>
+                </div>
+                ${payloadBodyHtml}
+            </div>
+        `;
+    } else if (meta.lastPayload !== null && meta.lastPayload !== undefined) {
+        payloadSectionHtml = `
+            <div>
+                <div class="ni-section-header">
+                    <span class="ni-section-title">Payload</span>
+                </div>
+                <pre class="ni-pre">${escapeHtml(meta.lastPayload)}</pre>
+            </div>
+        `;
+    } else {
+        payloadSectionHtml = '<div class="text-xs text-gray-400">Sin payload registrado en esta sesión.</div>';
+    }
+
+    bodyEl.innerHTML = `
+        <div class="ni-topic-box">
+            <span class="ni-topic-text">${escapeHtml(inspectedNodeId)}</span>
+            <button type="button" class="ni-btn" data-action="copy-text" data-copy="${escapeHtml(inspectedNodeId)}">Copiar</button>
+        </div>
+        <div class="ni-grid">${metaStats.join('')}</div>
+        ${payloadSectionHtml}
+        <button type="button" class="ni-btn ni-btn-primary" data-action="filter-topic" data-topic="${escapeHtml(inspectedNodeId)}">
+            Filtrar en Messages
+        </button>
+    `;
+    bodyEl.scrollTop = prevBodyScroll;
+    const preEl = bodyEl.querySelector('.ni-pre');
+    if (preEl) preEl.scrollTop = prevPreScroll;
+}
+
+function setupNodeInspectorHandlers() {
+    const closeBtn = document.getElementById('node-inspector-close');
+    if (closeBtn) {
+        closeBtn.addEventListener('click', () => closeNodeInspector());
+    }
+
+    const bodyEl = document.getElementById('node-inspector-body');
+    if (bodyEl) {
+        bodyEl.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-action]');
+            if (!btn) return;
+            const action = btn.dataset.action;
+            if (action === 'copy-text') {
+                copyTextToClipboard(btn.dataset.copy || '', btn);
+            } else if (action === 'toggle-raw') {
+                inspectorRawMode = !inspectorRawMode;
+                renderNodeInspector();
+            } else if (action === 'filter-topic') {
+                const topic = btn.dataset.topic;
+                if (topic) filterMessagesByTopic(topic);
+            } else if (action === 'inspect-leaf') {
+                const topic = btn.dataset.topic;
+                if (topic) {
+                    if (network && nodes && nodes.get(topic)) {
+                        network.selectNodes([topic]);
+                    }
+                    openNodeInspector(topic);
+                }
+            }
+        });
+    }
+
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && inspectedNodeId && !document.fullscreenElement) {
+            closeNodeInspector();
+        }
+    });
+
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => resizeNetworkCanvas(), 80);
+    });
+    document.addEventListener('fullscreenchange', () => {
+        setTimeout(() => resizeNetworkCanvas(), 60);
+    });
 }
 
 // ============================================================
@@ -516,16 +1207,13 @@ function loadTopicsFromAPI() {
             const topicFilterEl = document.getElementById('topic-filter');
             if (!topicFilterEl) return;
 
-            const allTopicsOption = topicFilterEl.querySelector('option[value="all"]');
+            const currentSelection = topicFilterEl.value || (window.Alpine && Alpine.store('mqtt') ? Alpine.store('mqtt').selectedTopic : 'all') || 'all';
+
             topicFilterEl.innerHTML = '';
-            if (allTopicsOption) {
-                topicFilterEl.appendChild(allTopicsOption);
-            } else {
-                const option = document.createElement('option');
-                option.value = 'all';
-                option.textContent = 'All Topics';
-                topicFilterEl.appendChild(option);
-            }
+            const allOption = document.createElement('option');
+            allOption.value = 'all';
+            allOption.textContent = 'All Topics';
+            topicFilterEl.appendChild(allOption);
 
             // Sort favorites to top
             const topics = data.topics || [];
@@ -535,6 +1223,7 @@ function loadTopicsFromAPI() {
                 return 0;
             });
 
+            let hasSelection = currentSelection === 'all';
             topics.forEach(topic => {
                 const option = document.createElement('option');
                 option.value = topic.topic;
@@ -542,7 +1231,12 @@ function loadTopicsFromAPI() {
                 const count = topic.message_count != null ? ` (${topic.message_count})` : '';
                 option.textContent = `${star}${topic.topic}${count}`;
                 topicFilterEl.appendChild(option);
+                if (topic.topic === currentSelection) hasSelection = true;
             });
+
+            if (hasSelection) {
+                topicFilterEl.value = currentSelection;
+            }
         })
         .catch(error => console.error('Error loading topics:', error));
 }
@@ -552,10 +1246,10 @@ function loadFilteredMessages(customFilters = {}) {
     const messageList = document.getElementById('message-list');
     if (!messageList) return;
 
-    // Read topic from dropdown (not stale global)
+    // Read topic from dropdown (sync both specific topics and 'all')
     const topicEl = document.getElementById('topic-filter');
     const selectedTopic = topicEl ? topicEl.value : 'all';
-    if (selectedTopic !== 'all') {
+    if (window.Alpine && Alpine.store('mqtt')) {
         Alpine.store('mqtt').selectedTopic = selectedTopic;
     }
 
@@ -721,57 +1415,34 @@ function setupAdvancedSearchHandlers() {
         });
     }
 
-    // Fullscreen and reset buttons for network
+    // Fullscreen and clear buttons for network
     const fullscreenBtn = document.getElementById('fullscreen-btn');
     if (fullscreenBtn) {
         fullscreenBtn.addEventListener('click', function() {
-            const networkDiv = document.getElementById('network-visualization');
-            if (networkDiv.requestFullscreen) {
-                networkDiv.requestFullscreen();
-            } else if (networkDiv.webkitRequestFullscreen) {
-                networkDiv.webkitRequestFullscreen();
-            } else if (networkDiv.msRequestFullscreen) {
-                networkDiv.msRequestFullscreen();
+            if (document.fullscreenElement && document.exitFullscreen) {
+                document.exitFullscreen().catch(() => {});
+                return;
+            }
+            const stageEl = document.getElementById('network-stage') || document.getElementById('network-visualization');
+            if (!stageEl) return;
+            if (stageEl.requestFullscreen) {
+                stageEl.requestFullscreen();
+            } else if (stageEl.webkitRequestFullscreen) {
+                stageEl.webkitRequestFullscreen();
+            } else if (stageEl.msRequestFullscreen) {
+                stageEl.msRequestFullscreen();
             }
         });
     }
 
-    const resetBtn = document.getElementById('reset-nodes-btn');
-    if (resetBtn) {
-        resetBtn.addEventListener('click', function() {
-            if (network) {
-                pinnedNodes.forEach(nodeId => {
-                    const node = nodes.get(nodeId);
-                    if (node) {
-                        nodes.update({
-                            id: nodeId,
-                            fixed: false,
-                            color: node.originalColor || '#97C2FC'
-                        });
-                    }
-                });
-                pinnedNodes.clear();
-
-                network.setOptions({
-                    physics: {
-                        enabled: true,
-                        stabilization: {
-                            enabled: true,
-                            iterations: 150,
-                            updateInterval: 25,
-                            fit: true
-                        }
-                    }
-                });
-
-                setTimeout(() => {
-                    network.fit({
-                        animation: { duration: 1000, easingFunction: 'easeInOutQuad' }
-                    });
-                }, 500);
-            }
+    const clearNodesBtn = document.getElementById('clear-nodes-btn');
+    if (clearNodesBtn) {
+        clearNodesBtn.addEventListener('click', function() {
+            clearNetworkGraph();
         });
     }
+
+    setupNodeInspectorHandlers();
 }
 
 // Topic filter change handler
@@ -832,9 +1503,19 @@ function initDebugBar() {
     closeButton.innerHTML = '&times;';
     closeButton.onclick = closeDebugBar;
     debugBar.appendChild(closeButton);
+}
 
+function startDebugBarPolling() {
+    if (debugBarInterval) return;
     updateDebugBar();
-    setInterval(updateDebugBar, 1000);
+    debugBarInterval = setInterval(updateDebugBar, 2000);
+}
+
+function stopDebugBarPolling() {
+    if (debugBarInterval) {
+        clearInterval(debugBarInterval);
+        debugBarInterval = null;
+    }
 }
 
 function toggleDebugBar() {
@@ -843,11 +1524,17 @@ function toggleDebugBar() {
         .then(data => {
             debugBar.style.display = data.enabled ? 'block' : 'none';
             debugBarToggle.classList.toggle('active', data.enabled);
+            if (data.enabled) {
+                startDebugBarPolling();
+            } else {
+                stopDebugBarPolling();
+            }
         });
 }
 
 function closeDebugBar() {
     debugBar.style.display = 'none';
+    stopDebugBarPolling();
     fetch('/toggle-debug-bar', { method: 'POST' });
     debugBarToggle.classList.remove('active');
 }
@@ -1046,6 +1733,10 @@ function brokersComponent() {
         editId: null,
         error: '',
         form: { name: '', host: '', port: 1883, username: '', password: '', mqtt_version: '3.1.1', topics: '#', tls_enabled: false, tls_insecure: false },
+        init() {
+            this.loadBrokers();
+            window.addEventListener('refresh-brokers', () => this.loadBrokers());
+        },
         async loadBrokers() {
             try {
                 const resp = await fetch('/api/v1/brokers/');
@@ -1066,36 +1757,56 @@ function brokersComponent() {
             this.form = { name: broker.name, host: broker.host, port: broker.port, username: broker.username || '', password: '', mqtt_version: broker.mqtt_version, topics: broker.topics, tls_enabled: broker.tls_enabled, tls_insecure: broker.tls_insecure };
             this.editId = broker.id;
             this.showForm = true;
+            this.error = '';
         },
         async saveBroker() {
             this.error = '';
             const url = this.editId ? `/api/v1/brokers/${this.editId}` : '/api/v1/brokers/';
             const method = this.editId ? 'PUT' : 'POST';
+            const payload = { ...this.form };
+            if (this.editId && !payload.password) {
+                delete payload.password;
+            }
             try {
-                const resp = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(this.form) });
-                if (!resp.ok && resp.status !== 201) { this.error = `Server error (${resp.status})`; return; }
-                const data = await resp.json();
-                if (data.status === 'success') {
+                const resp = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+                const data = await resp.json().catch(() => null);
+                if (!resp.ok && resp.status !== 201) {
+                    this.error = data?.error?.message || `Server error (${resp.status})`;
+                    return;
+                }
+                if (data && data.status === 'success') {
                     this.resetForm();
                     await this.loadBrokers();
+                    window.dispatchEvent(new CustomEvent('brokers-updated'));
                 } else {
-                    this.error = data.error?.message || 'Failed to save broker';
+                    this.error = data?.error?.message || 'Failed to save broker';
                 }
             } catch (e) { this.error = 'Network error: ' + e.message; }
         },
         async deleteBroker(id) {
+            this.error = '';
             try {
-                await fetch(`/api/v1/brokers/${id}`, { method: 'DELETE' });
+                const resp = await fetch(`/api/v1/brokers/${id}`, { method: 'DELETE' });
+                if (!resp.ok) { this.error = `Failed to delete broker (${resp.status})`; return; }
                 await this.loadBrokers();
-            } catch (e) { console.error('Error deleting broker:', e); }
+                window.dispatchEvent(new CustomEvent('brokers-updated'));
+            } catch (e) { this.error = 'Error deleting broker: ' + e.message; }
         },
         async connectBroker(id) {
-            await fetch(`/api/v1/brokers/${id}/connect`, { method: 'POST' });
-            setTimeout(() => this.loadBrokers(), 1500);
+            this.error = '';
+            try {
+                const resp = await fetch(`/api/v1/brokers/${id}/connect`, { method: 'POST' });
+                if (!resp.ok) { this.error = `Failed to connect broker (${resp.status})`; return; }
+                setTimeout(() => this.loadBrokers(), 1500);
+            } catch (e) { this.error = 'Error connecting broker: ' + e.message; }
         },
         async disconnectBroker(id) {
-            await fetch(`/api/v1/brokers/${id}/disconnect`, { method: 'POST' });
-            await this.loadBrokers();
+            this.error = '';
+            try {
+                const resp = await fetch(`/api/v1/brokers/${id}/disconnect`, { method: 'POST' });
+                if (!resp.ok) { this.error = `Failed to disconnect broker (${resp.status})`; return; }
+                await this.loadBrokers();
+            } catch (e) { this.error = 'Error disconnecting broker: ' + e.message; }
         },
     };
 }

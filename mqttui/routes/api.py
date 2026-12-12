@@ -1,7 +1,7 @@
 # TODO: Remove legacy /api/ routes in Phase 5 after frontend migrates to /api/v1/
 # All new API development should use mqttui/routes/api_v1.py
 from flask import Blueprint, request, jsonify
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 
 from mqttui import state
@@ -27,7 +27,7 @@ def get_message_history():
 
         since = None
         if hours:
-            since = datetime.now() - timedelta(hours=int(hours))
+            since = datetime.now(timezone.utc) - timedelta(hours=int(hours))
 
         if ext.db:
             messages_list = ext.db.get_messages(

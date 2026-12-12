@@ -26,9 +26,12 @@
                     <div x-show="searchOpen" x-transition>
 
                     <!-- Broker Filter -->
-                    <div class="mb-4" x-data="{ brokers: [] }" x-init="
-                        fetch('/api/v1/brokers/').then(r => { if (r.ok && (r.headers.get('content-type')||'').includes('json')) return r.json(); }).then(d => { if (d) brokers = (d.data||d).brokers || [] })
-                    ">
+                    <div class="mb-4" x-data="{
+                        brokers: [],
+                        fetchBrokers() {
+                            fetch('/api/v1/brokers/').then(r => { if (r.ok && (r.headers.get('content-type')||'').includes('json')) return r.json(); }).then(d => { if (d) this.brokers = (d.data||d).brokers || [] })
+                        }
+                    }" x-init="fetchBrokers(); window.addEventListener('brokers-updated', () => fetchBrokers())">
                         <label class="block text-sm font-medium mb-2">Broker</label>
                         <select id="broker-filter" class="block w-full rounded-md bg-gray-700 border-gray-600 text-white">
                             <option value="all">All Brokers</option>
@@ -143,32 +146,32 @@
 
             <!-- Tab Bar -->
             <div class="flex border-b border-gray-700 px-4">
-                <button @click="activeTab = 'dashboard'"
+                <button @click="setTab('dashboard')"
                         :class="activeTab === 'dashboard' ? 'border-blue-500 text-blue-400' : 'border-transparent text-gray-400 hover:text-gray-200'"
                         class="px-4 py-2 text-sm font-medium border-b-2 transition-colors">
                     Dashboard
                 </button>
-                <button @click="activeTab = 'rules'; if (!rulesLoaded) { htmx.ajax('GET', '/partials/rules', {target: '#rules-panel', swap: 'innerHTML'}); rulesLoaded = true; }"
+                <button @click="setTab('rules'); if (!rulesLoaded) { htmx.ajax('GET', '/partials/rules', {target: '#rules-panel', swap: 'innerHTML'}); rulesLoaded = true; }"
                         :class="activeTab === 'rules' ? 'border-blue-500 text-blue-400' : 'border-transparent text-gray-400 hover:text-gray-200'"
                         class="px-4 py-2 text-sm font-medium border-b-2 transition-colors">
                     Rules
                 </button>
-                <button @click="activeTab = 'alerts'; if (!alertsLoaded) { htmx.ajax('GET', '/partials/alerts', {target: '#alerts-panel', swap: 'innerHTML'}); alertsLoaded = true; }"
+                <button @click="setTab('alerts'); htmx.ajax('GET', '/partials/alerts', {target: '#alerts-panel', swap: 'innerHTML'}); alertsLoaded = true;"
                         :class="activeTab === 'alerts' ? 'border-blue-500 text-blue-400' : 'border-transparent text-gray-400 hover:text-gray-200'"
                         class="px-4 py-2 text-sm font-medium border-b-2 transition-colors">
                     Alerts
                 </button>
-                <button @click="activeTab = 'analytics'; if (!analyticsLoaded) { htmx.ajax('GET', '/partials/analytics', {target: '#analytics-panel', swap: 'innerHTML'}); analyticsLoaded = true; }"
+                <button @click="setTab('analytics'); if (!analyticsLoaded) { htmx.ajax('GET', '/partials/analytics', {target: '#analytics-panel', swap: 'innerHTML'}); analyticsLoaded = true; }"
                         :class="activeTab === 'analytics' ? 'border-blue-500 text-blue-400' : 'border-transparent text-gray-400 hover:text-gray-200'"
                         class="px-4 py-2 text-sm font-medium border-b-2 transition-colors">
                     Analytics
                 </button>
-                <button @click="activeTab = 'plugins'; if (!pluginsLoaded) { htmx.ajax('GET', '/partials/plugins', {target: '#plugins-panel', swap: 'innerHTML'}); pluginsLoaded = true; }"
+                <button @click="setTab('plugins'); if (!pluginsLoaded) { htmx.ajax('GET', '/partials/plugins', {target: '#plugins-panel', swap: 'innerHTML'}); pluginsLoaded = true; }"
                         :class="activeTab === 'plugins' ? 'border-blue-500 text-blue-400' : 'border-transparent text-gray-400 hover:text-gray-200'"
                         class="px-4 py-2 text-sm font-medium border-b-2 transition-colors">
                     Plugins
                 </button>
-                <button @click="activeTab = 'brokers'; if (!brokersLoaded) { brokersLoaded = true; }"
+                <button @click="setTab('brokers'); brokersLoaded = true; window.dispatchEvent(new CustomEvent('refresh-brokers'));"
                         :class="activeTab === 'brokers' ? 'border-blue-500 text-blue-400' : 'border-transparent text-gray-400 hover:text-gray-200'"
                         class="px-4 py-2 text-sm font-medium border-b-2 transition-colors">
                     Brokers
@@ -176,17 +179,30 @@
             </div>
 
             <!-- Dashboard Tab -->
-            <div x-show="activeTab === 'dashboard'" class="flex-1 p-4 flex flex-col gap-4 overflow-hidden">
+            <div x-show="activeTab === 'dashboard'" class="flex-1 min-h-0 p-4 flex flex-col gap-4 overflow-hidden">
                 <!-- Message Flow -->
-                <div class="bg-gray-800 rounded-lg shadow-md p-4 flex-1 flex flex-col">
+                <div class="bg-gray-800 rounded-lg shadow-md p-4 flex-1 flex flex-col min-h-0 overflow-hidden">
                     <div class="flex justify-between items-center mb-4">
                         <h2 class="text-xl font-semibold">Message Flow</h2>
                         <div class="flex space-x-2">
                             <button id="fullscreen-btn" class="px-3 py-1 bg-blue-600 hover:bg-blue-700 rounded text-sm">Fullscreen</button>
-                            <button id="reset-nodes-btn" class="px-3 py-1 bg-green-600 hover:bg-green-700 rounded text-sm">Reset</button>
+                            <button id="clear-nodes-btn" class="px-3 py-1 bg-gray-600 hover:bg-gray-700 rounded text-sm" title="Clear topic nodes from graph">Clear</button>
                         </div>
                     </div>
-                    <div id="network-visualization" class="flex-1 border border-gray-600 rounded"></div>
+                    <div id="network-stage" class="relative flex-1 min-h-0 overflow-hidden">
+                        <div id="network-visualization" class="w-full h-full overflow-hidden border border-gray-600 rounded"></div>
+                        <!-- Floating Node Inspector (100% client-side) -->
+                        <aside id="node-inspector" class="node-inspector hidden" aria-label="Node Inspector">
+                            <div class="node-inspector-header">
+                                <div class="min-w-0 flex-1">
+                                    <span id="node-inspector-badge" class="node-inspector-badge"></span>
+                                    <h3 id="node-inspector-title" class="node-inspector-title"></h3>
+                                </div>
+                                <button id="node-inspector-close" type="button" class="node-inspector-close" title="Close" aria-label="Close">&times;</button>
+                            </div>
+                            <div id="node-inspector-body" class="node-inspector-body"></div>
+                        </aside>
+                    </div>
                 </div>
 
                 <!-- Messages -->
@@ -230,11 +246,7 @@
 
             <!-- Rules Tab -->
             <div x-show="activeTab === 'rules'" class="flex-1 flex flex-col overflow-hidden p-4">
-                <div id="rules-panel"
-                     hx-get="/partials/rules"
-                     hx-trigger="intersect once"
-                     hx-swap="innerHTML"
-                     class="flex-1 overflow-y-auto">
+                <div id="rules-panel" class="flex-1 overflow-y-auto">
                     <div class="text-center p-4 text-gray-400">Loading rules...</div>
                 </div>
             </div>

@@ -3,7 +3,7 @@ from flask import Blueprint, request
 from flask_login import login_required
 
 from mqttui.helpers import api_success, api_error
-from mqttui.extensions import sa
+from mqttui.extensions import sa, limiter
 from mqttui.models import Broker
 from mqttui.broker_manager import get_broker_manager
 
@@ -12,6 +12,7 @@ brokers_bp = Blueprint('brokers', __name__, url_prefix='/api/v1/brokers')
 
 @brokers_bp.route('/', methods=['GET'])
 @login_required
+@limiter.exempt
 def list_brokers():
     """List all configured brokers with connection status."""
     brokers = Broker.query.order_by(Broker.created_at).all()
@@ -43,15 +44,15 @@ def create_broker():
     broker = Broker(
         name=data['name'],
         host=data['host'],
-        port=data.get('port', 1883),
-        username=data.get('username'),
-        password=data.get('password'),
+        port=int(data.get('port', 1883)),
+        username=data.get('username') or None,
+        password=data.get('password') or None,
         mqtt_version=data.get('mqtt_version', '3.1.1'),
-        topics=data.get('topics', '#'),
-        tls_enabled=data.get('tls_enabled', False),
-        tls_ca_certs=data.get('tls_ca_certs'),
-        tls_insecure=data.get('tls_insecure', False),
-        is_active=data.get('is_active', True),
+        topics=data.get('topics', '#') or '#',
+        tls_enabled=bool(data.get('tls_enabled', False)),
+        tls_ca_certs=data.get('tls_ca_certs') or None,
+        tls_insecure=bool(data.get('tls_insecure', False)),
+        is_active=bool(data.get('is_active', True)),
     )
     sa.session.add(broker)
     sa.session.commit()
@@ -62,7 +63,7 @@ def create_broker():
         if mgr:
             mgr.add_connection(broker)
 
-    return api_success({'broker': broker.to_dict()}), 201
+    return api_success({'broker': broker.to_dict()}, 201)
 
 
 @brokers_bp.route('/<int:broker_id>', methods=['GET'])
@@ -98,7 +99,11 @@ def update_broker(broker_id):
     for field in ['name', 'host', 'port', 'username', 'password', 'mqtt_version',
                   'topics', 'tls_enabled', 'tls_ca_certs', 'tls_insecure', 'is_active']:
         if field in data:
-            setattr(broker, field, data[field])
+            if field == 'password' and not data[field]:
+                # Keep existing saved password when edit form submits blank password
+                continue
+            value = int(data[field]) if field == 'port' else data[field]
+            setattr(broker, field, value)
 
     sa.session.commit()
 
@@ -169,6 +174,7 @@ def disconnect_broker(broker_id):
 
 @brokers_bp.route('/status', methods=['GET'])
 @login_required
+@limiter.exempt
 def broker_status():
     """Get live connection status for all brokers."""
     mgr = get_broker_manager()

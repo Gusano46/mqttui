@@ -6,12 +6,13 @@ Replaces the single-client approach in mqtt_client.py.
 import os
 import logging
 import ssl
-from datetime import datetime
+from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import CallbackAPIVersion
 
 from mqttui.events import mqtt_message_received
+from mqttui.helpers import format_utc_iso
 import mqttui.state as state
 
 logger = logging.getLogger(__name__)
@@ -42,14 +43,17 @@ class ManagedConnection:
 
     def __init__(self, broker_id, name, host, port, username=None, password=None,
                  mqtt_version='3.1.1', topics='#', tls_enabled=False,
-                 tls_ca_certs=None, tls_insecure=False):
+                 tls_ca_certs=None, tls_insecure=False, keepalive=60,
+                 on_state_change=None):
         self.broker_id = broker_id
         self.name = name
         self.host = host
         self.port = port
-        self.topics_str = topics
+        self.keepalive = keepalive
+        self.topics_str = topics or '#'
         self.connected = False
         self.error = None
+        self._on_state_change = on_state_change
 
         # Create paho-mqtt client
         protocol = mqtt.MQTTv5 if mqtt_version == '5' else mqtt.MQTTv311
@@ -58,6 +62,7 @@ class ManagedConnection:
             client_id=f"mqttui_{os.getpid()}_{broker_id}",
             protocol=protocol,
         )
+        self.client.reconnect_delay_set(min_delay=1, max_delay=30)
 
         if username and password:
             self.client.username_pw_set(username, password)
@@ -80,20 +85,28 @@ class ManagedConnection:
         if rc == 0:
             self.connected = True
             self.error = None
-            state.connection_count += 1
-            for topic in [t.strip() for t in self.topics_str.split(',')]:
+            if self._on_state_change:
+                self._on_state_change()
+            else:
+                state.connection_count += 1
+            for topic in [t.strip() for t in self.topics_str.split(',') if t.strip()]:
                 client.subscribe(topic)
                 logger.info(f"[{self.name}] Subscribed to: {topic}")
             logger.info(f"[{self.name}] Connected to {self.host}:{self.port}")
         else:
             self.connected = False
             self.error = MQTT_RC_CODES.get(rc, f"Unknown error (rc: {rc})")
+            if self._on_state_change:
+                self._on_state_change()
             logger.error(f"[{self.name}] Connection failed: {self.error}")
 
     def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties=None):
         rc = reason_code.value if hasattr(reason_code, 'value') else int(reason_code)
         self.connected = False
-        state.connection_count = max(0, state.connection_count - 1)
+        if self._on_state_change:
+            self._on_state_change()
+        else:
+            state.connection_count = max(0, state.connection_count - 1)
         if rc != 0:
             self.error = MQTT_RC_CODES.get(rc, f"Unexpected disconnect (rc: {rc})")
             logger.warning(f"[{self.name}] Disconnected: {self.error}")
@@ -104,13 +117,14 @@ class ManagedConnection:
         except UnicodeDecodeError:
             payload = msg.payload.hex()
 
-        timestamp = datetime.now()
+        timestamp = datetime.now(timezone.utc)
+        timestamp_iso = format_utc_iso(timestamp)
 
         # Update shared in-memory state
         message = {
             'topic': msg.topic,
             'payload': payload,
-            'timestamp': timestamp.isoformat(),
+            'timestamp': timestamp_iso,
             'broker_id': self.broker_id,
             'broker_name': self.name,
         }
@@ -125,7 +139,7 @@ class ManagedConnection:
             debug_bar.record('mqtt', 'last_topic', msg.topic)
             debug_bar.record('mqtt', 'last_payload', payload[:200])
             debug_bar.record('mqtt', 'last_broker', f"{self.name} ({self.host}:{self.port})")
-            debug_bar.record('mqtt', 'last_timestamp', timestamp.isoformat())
+            debug_bar.record('mqtt', 'last_timestamp', timestamp_iso)
         except Exception:
             pass
 
@@ -143,21 +157,30 @@ class ManagedConnection:
 
     def start(self):
         try:
-            self.client.connect(self.host, self.port, keepalive=60)
+            # connect_async + loop_start ensures paho-mqtt automatically retries
+            # if the broker is not yet reachable at container startup
+            self.client.connect_async(self.host, self.port, keepalive=self.keepalive)
             self.client.loop_start()
-            logger.info(f"[{self.name}] Connecting to {self.host}:{self.port}")
+            logger.info(f"[{self.name}] Connecting asynchronously to {self.host}:{self.port}")
         except Exception as e:
             self.connected = False
             self.error = str(e)
-            logger.error(f"[{self.name}] Failed to connect: {e}")
+            if self._on_state_change:
+                self._on_state_change()
+            logger.error(f"[{self.name}] Failed to start connection: {e}")
 
     def stop(self):
         try:
-            self.client.loop_stop()
             self.client.disconnect()
         except Exception:
             pass
+        try:
+            self.client.loop_stop()
+        except Exception:
+            pass
         self.connected = False
+        if self._on_state_change:
+            self._on_state_change()
 
     def publish(self, topic, payload, qos=0, retain=False):
         if self.client and self.connected:
@@ -181,8 +204,13 @@ class BrokerManager:
         self.app = app
         self.connections = {}  # broker_id -> ManagedConnection
 
+    def _sync_connection_count(self):
+        """Derive global connection_count accurately from active connections."""
+        state.connection_count = sum(1 for c in self.connections.values() if c.connected)
+
     def add_connection(self, broker):
         """Add and start a connection from a Broker model instance or dict."""
+        default_keepalive = self.app.config.get('MQTT_KEEPALIVE', 60) if self.app else 60
         if isinstance(broker, dict):
             broker_id = broker['id']
             conn = ManagedConnection(
@@ -197,6 +225,8 @@ class BrokerManager:
                 tls_enabled=broker.get('tls_enabled', False),
                 tls_ca_certs=broker.get('tls_ca_certs'),
                 tls_insecure=broker.get('tls_insecure', False),
+                keepalive=broker.get('keepalive', default_keepalive),
+                on_state_change=self._sync_connection_count,
             )
         else:
             broker_id = broker.id
@@ -212,6 +242,8 @@ class BrokerManager:
                 tls_enabled=broker.tls_enabled,
                 tls_ca_certs=broker.tls_ca_certs,
                 tls_insecure=broker.tls_insecure,
+                keepalive=default_keepalive,
+                on_state_change=self._sync_connection_count,
             )
 
         # Stop existing connection if replacing
@@ -220,12 +252,14 @@ class BrokerManager:
 
         self.connections[broker_id] = conn
         conn.start()
+        self._sync_connection_count()
         return conn
 
     def remove_connection(self, broker_id):
         conn = self.connections.pop(broker_id, None)
         if conn:
             conn.stop()
+        self._sync_connection_count()
 
     def get_connection(self, broker_id):
         return self.connections.get(broker_id)

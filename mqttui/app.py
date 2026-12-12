@@ -1,11 +1,100 @@
 import os
+from datetime import datetime, timedelta
 
 import structlog
 from flask import Flask
 
 from mqttui.extensions import socketio, sa, login_manager
 from mqttui.events import mqtt_message_received, rule_fired, alert_triggered
+from mqttui.helpers import format_utc_iso
 from mqttui.logging_config import configure_logging
+import mqttui.state as state
+
+_active_app = None
+_socketio_handlers_registered = False
+
+
+def _register_socketio_handlers():
+    """Register WebSocket connect/disconnect handlers once to track active clients."""
+    global _socketio_handlers_registered
+    if _socketio_handlers_registered:
+        return
+    _socketio_handlers_registered = True
+
+    @socketio.on('connect')
+    def _handle_ws_connect():
+        state.active_websockets += 1
+        try:
+            from debug_bar import debug_bar
+            debug_bar.record('performance', 'active_websockets', state.active_websockets)
+        except Exception:
+            pass
+
+    @socketio.on('disconnect')
+    def _handle_ws_disconnect():
+        state.active_websockets = max(0, state.active_websockets - 1)
+        try:
+            from debug_bar import debug_bar
+            debug_bar.record('performance', 'active_websockets', state.active_websockets)
+        except Exception:
+            pass
+
+
+def run_db_maintenance(app=None):
+    """Enforce DB_CLEANUP_DAYS, max message cap, AlertHistory cap, and WAL checkpoint."""
+    target_app = app or _active_app
+    if target_app is None:
+        return
+
+    log = structlog.get_logger(__name__)
+    import mqttui.extensions as ext
+
+    days = int(target_app.config.get('DB_CLEANUP_DAYS', 30))
+    max_alerts = int(target_app.config.get('DB_MAX_ALERTS', 2000))
+
+    # 1. Clean up old MQTT messages and reclaim WAL/free pages
+    if ext.db:
+        try:
+            deleted_old = ext.db.cleanup_old_data(days)
+            ext.db._cleanup_old_messages(force=True)
+            log.info("Scheduled SQLite message maintenance completed",
+                     deleted_by_age=deleted_old, retention_days=days)
+        except Exception as e:
+            log.error("Scheduled message DB maintenance failed", error=str(e))
+
+    # 2. Prune AlertHistory by age and max row count
+    try:
+        with target_app.app_context():
+            from mqttui.rules.models import AlertHistory
+            cutoff = datetime.utcnow() - timedelta(days=days)
+            deleted_alerts = AlertHistory.query.filter(
+                AlertHistory.fired_at < cutoff
+            ).delete(synchronize_session=False)
+
+            total_alerts = AlertHistory.query.count()
+            if total_alerts > max_alerts:
+                excess = total_alerts - max_alerts
+                old_ids = [
+                    row[0] for row in sa.session.query(AlertHistory.id)
+                    .order_by(AlertHistory.id.asc())
+                    .limit(excess)
+                    .all()
+                ]
+                if old_ids:
+                    deleted_alerts += AlertHistory.query.filter(
+                        AlertHistory.id.in_(old_ids)
+                    ).delete(synchronize_session=False)
+
+            if deleted_alerts:
+                sa.session.commit()
+                log.info("Pruned AlertHistory records", deleted=deleted_alerts)
+    except Exception as e:
+        log.error("Scheduled AlertHistory maintenance failed", error=str(e))
+        try:
+            with target_app.app_context():
+                sa.session.rollback()
+        except Exception:
+            pass
 
 
 def _on_mqtt_message(sender, **kwargs):
@@ -22,7 +111,7 @@ def _on_mqtt_message(sender, **kwargs):
     msg_data = {
         'topic': topic,
         'payload': payload,
-        'timestamp': timestamp.isoformat(),
+        'timestamp': format_utc_iso(timestamp),
         'retain': retain,
         'broker_id': kwargs.get('broker_id'),
         'broker_name': kwargs.get('broker_name'),
@@ -73,10 +162,15 @@ def create_app(config=None):
     app.config['DB_PATH'] = os.getenv('DB_PATH', 'mqtt_messages.db')
     app.config['DB_MAX_MESSAGES'] = int(os.getenv('DB_MAX_MESSAGES', 10000))
     app.config['DB_CLEANUP_DAYS'] = int(os.getenv('DB_CLEANUP_DAYS', 30))
+    app.config['DB_MAX_ALERTS'] = int(os.getenv('DB_MAX_ALERTS', 2000))
+    app.config['DB_CLEANUP_INTERVAL_HOURS'] = int(os.getenv('DB_CLEANUP_INTERVAL_HOURS', 6))
 
     # Override with passed config dict
     if config:
         app.config.update(config)
+
+    global _active_app
+    _active_app = app
 
     # Set up structured logging via structlog
     log_level_name = os.getenv('LOG_LEVEL', 'DEBUG' if app.config['DEBUG'] else 'INFO').upper()
@@ -90,8 +184,9 @@ def create_app(config=None):
             "SECRET_KEY is insecure. Set a strong SECRET_KEY environment variable for production."
         )
 
-    # Initialize SocketIO with gevent async mode
+    # Initialize SocketIO with gevent async mode and track active WS clients
     socketio.init_app(app, async_mode='gevent')
+    _register_socketio_handlers()
 
     # Initialize batch emitter for Socket.IO message batching (100ms windows)
     from mqttui.socketio_batch import init_batch_emitter
@@ -103,6 +198,8 @@ def create_app(config=None):
 
     # Configure and initialize SQLAlchemy for user database
     db_dir = os.path.dirname(os.path.abspath(app.config.get('DB_PATH', 'mqtt_messages.db')))
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     app.config.setdefault('SQLALCHEMY_DATABASE_URI', f"sqlite:///{os.path.join(db_dir, 'mqttui_users.db')}")
     app.config.setdefault('SQLALCHEMY_TRACK_MODIFICATIONS', False)
     sa.init_app(app)
@@ -185,6 +282,27 @@ def create_app(config=None):
     from mqttui.rules.engine import RuleEngine
     rule_engine = RuleEngine(app=app)
     rule_engine.connect()
+
+    # Schedule periodic SQLite cleanup/checkpoint using the running scheduler
+    if rule_engine._scheduler is not None and not app.config.get('TESTING'):
+        try:
+            from apscheduler.triggers.interval import IntervalTrigger
+            interval_hours = max(1, int(app.config.get('DB_CLEANUP_INTERVAL_HOURS', 6)))
+            rule_engine._scheduler.add_job(
+                run_db_maintenance,
+                trigger=IntervalTrigger(hours=interval_hours),
+                id='db_maintenance',
+                replace_existing=True,
+            )
+            structlog.get_logger(__name__).info(
+                "Scheduled DB maintenance job",
+                interval_hours=interval_hours,
+                retention_days=app.config['DB_CLEANUP_DAYS'],
+                max_messages=app.config['DB_MAX_MESSAGES'],
+                max_alerts=app.config['DB_MAX_ALERTS'],
+            )
+        except Exception as e:
+            structlog.get_logger(__name__).warning("Failed to schedule DB maintenance job", error=str(e))
 
     # Initialize plugin registry (Phase 7)
     from mqttui.plugins.registry import init_plugin_registry

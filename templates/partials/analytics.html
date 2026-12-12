@@ -9,7 +9,7 @@
         <div class="space-y-2">
             <template x-for="t in topics" :key="t.topic">
                 <div class="flex items-center justify-between bg-gray-700 rounded p-2 cursor-pointer hover:bg-gray-600"
-                     @click="selectedTopic = (selectedTopic === t.topic ? null : t.topic)">
+                     @click="selectTopic(t.topic)">
                     <span class="text-sm text-blue-400 truncate flex-1" x-text="t.topic"></span>
                     <div class="flex gap-3 text-xs text-gray-300 ml-2">
                         <span x-text="t.rate_per_min.toFixed(1) + '/min'"></span>
@@ -70,14 +70,49 @@ function analyticsWidget() {
         refreshInterval: null,
 
         init() {
+            this.isActive = true;
             this.fetchAnalytics();
-            // Auto-refresh every 5 seconds
-            this.refreshInterval = setInterval(() => this.fetchAnalytics(), 5000);
+            this.startPolling();
+            window.addEventListener('tab-changed', (e) => {
+                this.isActive = (e.detail === 'analytics');
+                if (this.isActive) {
+                    this.fetchAnalytics();
+                    this.startPolling();
+                } else {
+                    this.stopPolling();
+                }
+            });
+        },
+
+        startPolling() {
+            if (this.refreshInterval) return;
+            this.refreshInterval = setInterval(() => {
+                if (this.isActive) this.fetchAnalytics();
+            }, 5000);
+        },
+
+        stopPolling() {
+            if (this.refreshInterval) {
+                clearInterval(this.refreshInterval);
+                this.refreshInterval = null;
+            }
+        },
+
+        selectTopic(topic) {
+            if (this.selectedTopic === topic) {
+                this.selectedTopic = null;
+                this.selectedHistograms = {};
+            } else {
+                this.selectedTopic = topic;
+                const found = this.topics.find(t => t.topic === topic);
+                this.selectedHistograms = found ? (found.histograms || {}) : {};
+            }
         },
 
         async fetchAnalytics() {
             try {
                 const resp = await fetch('/api/v1/analytics/topics?limit=10');
+                if (!resp.ok) return;
                 const json = await resp.json();
                 if (json.status === 'success') {
                     this.topics = json.data.topics;
@@ -85,7 +120,7 @@ function analyticsWidget() {
                     // Update selected topic histogram if still selected
                     if (this.selectedTopic) {
                         const found = this.topics.find(t => t.topic === this.selectedTopic);
-                        this.selectedHistograms = found ? found.histograms : {};
+                        this.selectedHistograms = found ? (found.histograms || {}) : {};
                     }
                 }
             } catch (e) {
@@ -94,7 +129,7 @@ function analyticsWidget() {
         },
 
         destroy() {
-            if (this.refreshInterval) clearInterval(this.refreshInterval);
+            this.stopPolling();
         }
     };
 }

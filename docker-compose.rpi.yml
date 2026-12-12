@@ -1,0 +1,50 @@
+services:
+  mqttui_web:
+    container_name: mqttui_web
+    build:
+      context: .
+      dockerfile: Dockerfile.multiarch
+    restart: unless-stopped
+    ports:
+      - "8088:5000"
+    environment:
+      - TZ=America/Mexico_City
+      - DEBUG=False
+      - HOST=0.0.0.0
+      - PORT=5000
+      - LOG_LEVEL=INFO
+      - MQTT_BROKER=mqtt
+      - MQTT_PORT=1883
+      - MQTT_USERNAME=${MQTT_USERNAME:-}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-}
+      - MQTT_KEEPALIVE=60
+      - MQTT_VERSION=3.1.1
+      - MQTT_TOPICS=#
+      - SECRET_KEY=${SECRET_KEY:-change-me-rpi5-mqttui-secret}
+      - MQTTUI_ADMIN_USER=${MQTTUI_ADMIN_USER:-admin}
+      - MQTTUI_ADMIN_PASSWORD=${MQTTUI_ADMIN_PASSWORD:-admin}
+      - MQTTUI_RATE_LIMIT=60/minute
+      - DB_ENABLED=True
+      - DB_PATH=/app/data/mqtt_messages.db
+      - DB_MAX_MESSAGES=10000
+      - DB_CLEANUP_DAYS=14
+      - DB_MAX_ALERTS=2000
+      - DB_CLEANUP_INTERVAL_HOURS=6
+    volumes:
+      - mqttui-data:/app/data
+    networks:
+      - iotgus
+    mem_limit: 256m
+    cpus: 1.0
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  mqttui-data:
+
+networks:
+  iotgus:
+    external: true

@@ -11,7 +11,21 @@ import json
 import logging
 import time
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
+
+
+@dataclass
+class CachedRule:
+    """Thread-safe detached snapshot of an enabled Rule row."""
+    id: int
+    name: str
+    trigger_topic: str
+    condition_json: str
+    action_json: str
+    enabled: bool
+    rate_limit_per_min: int
+    schedule_cron: str | None
 
 from paho.mqtt.matcher import MQTTMatcher
 
@@ -25,15 +39,17 @@ logger = logging.getLogger(__name__)
 _engine = None
 
 
-def _fire_scheduled_rule(app, rule_id):
+def _fire_scheduled_rule(rule_id):
     """Module-level function for APScheduler pickle compatibility.
 
-    APScheduler serialises job targets; lambdas and bound methods cannot be
-    pickled, so we use a plain module-level function with explicit args.
+    APScheduler serialises job targets and arguments; Flask app instances
+    cannot be pickled, so we resolve the app from the module-level _engine.
     """
-    with app.app_context():
-        if _engine:
+    if _engine and _engine._app:
+        with _engine._app.app_context():
             _engine.fire_scheduled_rule(rule_id)
+    elif _engine:
+        _engine.fire_scheduled_rule(rule_id)
 
 
 def get_engine():
@@ -119,12 +135,15 @@ class RuleEngine:
             logger.error(f"Scheduled action error for rule {rule_id}: {e}")
             return
 
-        # Update rule stats
+        # Update rule stats directly in DB (cached rule is a detached snapshot)
         try:
             from mqttui.extensions import sa
-            rule.fire_count = (rule.fire_count or 0) + 1
-            rule.last_fired = datetime.utcnow()
-            sa.session.commit()
+            from mqttui.rules.models import Rule
+            db_rule = sa.session.get(Rule, rule.id)
+            if db_rule:
+                db_rule.fire_count = (db_rule.fire_count or 0) + 1
+                db_rule.last_fired = datetime.utcnow()
+                sa.session.commit()
         except Exception as e:
             logger.error(f"Failed to update stats for scheduled rule {rule_id}: {e}")
 
@@ -157,7 +176,7 @@ class RuleEngine:
                 self._scheduler.add_job(
                     _fire_scheduled_rule,
                     trigger=CronTrigger.from_crontab(rule.schedule_cron),
-                    args=[self._app, rule.id],
+                    args=[rule.id],
                     id=job_id,
                     replace_existing=True,
                 )
@@ -191,7 +210,17 @@ class RuleEngine:
             new_matcher = MQTTMatcher()
 
             for rule in enabled_rules:
-                new_rules[rule.id] = rule
+                cached = CachedRule(
+                    id=rule.id,
+                    name=rule.name,
+                    trigger_topic=rule.trigger_topic,
+                    condition_json=rule.condition_json,
+                    action_json=rule.action_json,
+                    enabled=bool(rule.enabled),
+                    rate_limit_per_min=rule.rate_limit_per_min or 10,
+                    schedule_cron=rule.schedule_cron,
+                )
+                new_rules[rule.id] = cached
                 # MQTTMatcher stores value at subscription key
                 # Multiple rules can share a topic, so store list
                 try:
@@ -297,11 +326,7 @@ class RuleEngine:
                 if rule is None:
                     continue
 
-                # Rate limit check
-                if not self._check_rate_limit(rule):
-                    continue
-
-                # Evaluate condition
+                # Evaluate condition BEFORE consuming rate-limit budget
                 try:
                     condition = json.loads(rule.condition_json) if rule.condition_json else {}
                 except json.JSONDecodeError:
@@ -310,14 +335,13 @@ class RuleEngine:
 
                 try:
                     if not evaluate(condition, payload_dict):
-                        # Condition did not match -- undo rate limit recording
-                        if rule.id in self._rule_timestamps and self._rule_timestamps[rule.id]:
-                            self._rule_timestamps[rule.id].pop()
-                        if self._global_timestamps:
-                            self._global_timestamps.pop()
                         continue
                 except ConditionError as e:
                     logger.error(f"Condition error for rule {rule.id}: {e}")
+                    continue
+
+                # Rate limit check (only counted when condition actually matched)
+                if not self._check_rate_limit(rule):
                     continue
 
                 # Execute action
@@ -342,12 +366,15 @@ class RuleEngine:
                     logger.error(f"Action execution error for rule {rule.id}: {e}")
                     continue
 
-                # Update rule stats
+                # Update rule stats directly in DB (cached rule is a detached snapshot)
                 try:
                     from mqttui.extensions import sa
-                    rule.fire_count = (rule.fire_count or 0) + 1
-                    rule.last_fired = datetime.utcnow()
-                    sa.session.commit()
+                    from mqttui.rules.models import Rule
+                    db_rule = sa.session.get(Rule, rule.id)
+                    if db_rule:
+                        db_rule.fire_count = (db_rule.fire_count or 0) + 1
+                        db_rule.last_fired = datetime.utcnow()
+                        sa.session.commit()
                 except Exception as e:
                     logger.error(f"Failed to update rule stats for {rule.id}: {e}")
 

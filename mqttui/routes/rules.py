@@ -57,12 +57,17 @@ def create_rule():
     if not action or not isinstance(action, dict) or 'type' not in action:
         return api_error("action is required and must have a 'type' key", "VALIDATION_ERROR", 400)
 
-    # SSRF validation for webhook actions
+    # SSRF validation for webhook and slack actions
     if action.get('type') == 'webhook':
         webhook_url = action.get('url', '')
         safe, reason = is_ssrf_safe(webhook_url)
         if not safe:
             return api_error(f"Webhook URL rejected: {reason}", "SSRF_BLOCKED", 400)
+    elif action.get('type') == 'slack':
+        slack_url = action.get('webhook_url', '')
+        safe, reason = is_ssrf_safe(slack_url)
+        if not safe:
+            return api_error(f"Slack webhook URL rejected: {reason}", "SSRF_BLOCKED", 400)
 
     # Build rule
     rule = Rule(
@@ -119,12 +124,18 @@ def update_rule(rule_id):
     if not data:
         return api_error("JSON body required", "VALIDATION_ERROR", 400)
 
-    # SSRF validation for webhook actions
-    if 'action' in data and isinstance(data['action'], dict) and data['action'].get('type') == 'webhook':
-        webhook_url = data['action'].get('url', '')
-        safe, reason = is_ssrf_safe(webhook_url)
-        if not safe:
-            return api_error(f"Webhook URL rejected: {reason}", "SSRF_BLOCKED", 400)
+    # SSRF validation for webhook and slack actions
+    if 'action' in data and isinstance(data['action'], dict):
+        if data['action'].get('type') == 'webhook':
+            webhook_url = data['action'].get('url', '')
+            safe, reason = is_ssrf_safe(webhook_url)
+            if not safe:
+                return api_error(f"Webhook URL rejected: {reason}", "SSRF_BLOCKED", 400)
+        elif data['action'].get('type') == 'slack':
+            slack_url = data['action'].get('webhook_url', '')
+            safe, reason = is_ssrf_safe(slack_url)
+            if not safe:
+                return api_error(f"Slack webhook URL rejected: {reason}", "SSRF_BLOCKED", 400)
 
     # Update only fields present in request
     if 'name' in data:
@@ -328,6 +339,30 @@ def _build_action_preview(action, context):
             'type': 'publish',
             'topic': action.get('topic', ''),
             'payload': action.get('payload', context.get('payload', '')),
+        }
+
+    elif action_type == 'telegram':
+        from mqttui.rules.actions import _substitute_template
+        template = action.get(
+            'message_template',
+            '🔔 *MQTT Alert*\n*Rule:* {{rule_name}}\n*Topic:* `{{topic}}`\n*Payload:* `{{payload}}`',
+        )
+        return {
+            'type': 'telegram',
+            'chat_id': action.get('chat_id', ''),
+            'message': _substitute_template(template, context),
+        }
+
+    elif action_type == 'slack':
+        from mqttui.rules.actions import _substitute_template
+        template = action.get(
+            'message_template',
+            '🔔 *MQTT Alert*\n>*Rule:* {{rule_name}}\n>*Topic:* `{{topic}}`\n>*Payload:* `{{payload}}`',
+        )
+        return {
+            'type': 'slack',
+            'webhook_url': action.get('webhook_url', ''),
+            'message': _substitute_template(template, context),
         }
 
     elif action_type == 'log':

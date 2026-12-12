@@ -111,14 +111,18 @@ def evaluate(condition, payload):
         return actual == value
     elif op == 'ne':
         return actual != value
-    elif op == 'gt':
-        return actual > value
-    elif op == 'lt':
-        return actual < value
-    elif op == 'gte':
-        return actual >= value
-    elif op == 'lte':
-        return actual <= value
+    elif op in ('gt', 'lt', 'gte', 'lte'):
+        try:
+            if op == 'gt':
+                return actual > value
+            elif op == 'lt':
+                return actual < value
+            elif op == 'gte':
+                return actual >= value
+            elif op == 'lte':
+                return actual <= value
+        except TypeError:
+            return False
     elif op == 'contains':
         return str(value) in str(actual)
     elif op == 'not_contains':

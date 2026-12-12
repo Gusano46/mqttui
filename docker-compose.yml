@@ -22,6 +22,7 @@ services:
     ports:
       - "8088:5000"
     environment:
+      - TZ=America/Mexico_City
       - DEBUG=False
       - HOST=0.0.0.0
       - PORT=5000

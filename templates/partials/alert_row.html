@@ -1,12 +1,12 @@
 <div class="bg-gray-700 rounded p-3 border-l-4
-  {% if alert.severity == 'critical' %}border-red-500
+  {% if alert.severity in ('critical', 'error') %}border-red-500
   {% elif alert.severity == 'warning' %}border-yellow-500
   {% else %}border-blue-500{% endif %}">
   <div class="flex justify-between items-start">
     <div class="flex-1">
       <div class="flex items-center gap-2 mb-1">
         <span class="text-xs px-2 py-0.5 rounded
-          {% if alert.severity == 'critical' %}bg-red-600
+          {% if alert.severity in ('critical', 'error') %}bg-red-600
           {% elif alert.severity == 'warning' %}bg-yellow-600
           {% else %}bg-blue-600{% endif %}">
           {{ alert.severity }}

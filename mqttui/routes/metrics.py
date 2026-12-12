@@ -6,7 +6,13 @@ and WebSocket activity. Designed for unauthenticated Prometheus scraping.
 from prometheus_client import Counter, Gauge, Histogram, generate_latest, CONTENT_TYPE_LATEST
 from flask import Blueprint, Response
 
+from mqttui.extensions import limiter
+
 metrics_bp = Blueprint('metrics', __name__)
+
+# Cap unique Prometheus topic labels to prevent unbounded memory growth
+MAX_METRIC_TOPICS = 200
+_tracked_metric_topics: set[str] = set()
 
 # Counters
 MQTT_MESSAGES = Counter('mqtt_messages_total', 'Total MQTT messages received', ['topic'])
@@ -28,6 +34,7 @@ WEBHOOK_DURATION = Histogram(
 
 
 @metrics_bp.route('/metrics')
+@limiter.exempt
 def prometheus_metrics():
     """Serve Prometheus metrics. No authentication required for scraping."""
     import mqttui.state as state
@@ -46,7 +53,13 @@ def prometheus_metrics():
 
 def _on_message_for_metrics(sender, **kwargs):
     """Increment mqtt_messages_total counter on MQTT message received."""
-    MQTT_MESSAGES.labels(topic=kwargs.get('topic', 'unknown')).inc()
+    topic = kwargs.get('topic', 'unknown')
+    if topic not in _tracked_metric_topics:
+        if len(_tracked_metric_topics) < MAX_METRIC_TOPICS:
+            _tracked_metric_topics.add(topic)
+        else:
+            topic = '__other__'
+    MQTT_MESSAGES.labels(topic=topic).inc()
 
 
 def _on_rule_fired_for_metrics(sender, **kwargs):

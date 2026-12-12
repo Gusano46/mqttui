@@ -5,7 +5,7 @@ All endpoints return JSON envelope: {"status": "success"|"error", "data": ..., "
 
 from flask import Blueprint, request, jsonify, current_app
 from flask_login import login_required, current_user
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 
 from mqttui import __version__
@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 @api_v1_bp.route('/messages')
 @login_required
+@limiter.exempt
 def get_messages():
     """Get paginated message history with filtering.
     ---
@@ -72,7 +73,7 @@ def get_messages():
 
         since = None
         if hours:
-            since = datetime.now() - timedelta(hours=int(hours))
+            since = datetime.now(timezone.utc) - timedelta(hours=int(hours))
 
         if ext.db:
             messages_list = ext.db.get_messages(
@@ -126,6 +127,7 @@ def get_messages():
 
 @api_v1_bp.route('/topics')
 @login_required
+@limiter.exempt
 def get_topics():
     """Get list of all topics with statistics.
     ---
@@ -157,6 +159,7 @@ def get_topics():
 
 @api_v1_bp.route('/topics/favorites')
 @login_required
+@limiter.exempt
 def get_favorites():
     """Get current user's bookmarked topics.
     ---
@@ -466,6 +469,7 @@ def publish_message():
 
 @api_v1_bp.route('/stats')
 @login_required
+@limiter.exempt
 def get_stats():
     """Get application statistics.
     ---
@@ -488,6 +492,7 @@ def get_stats():
 
 
 @api_v1_bp.route('/version')
+@limiter.exempt
 def get_version():
     """Get application version.
     ---

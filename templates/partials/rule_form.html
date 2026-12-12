@@ -1,9 +1,6 @@
 <div class="bg-gray-800 border border-gray-600 rounded p-4 mb-4"
-     x-data="ruleFormComponent(window.__ruleEditData || {})"
-     x-init="delete window.__ruleEditData">
-  {% if rule %}
-  <script>window.__ruleEditData = {{ rule.to_dict()|tojson }};</script>
-  {% endif %}
+     data-rule="{{ (rule.to_dict() if rule else {})|tojson|forceescape }}"
+     x-data="ruleFormComponent(JSON.parse($el.dataset.rule || '{}'))">
   <h4 class="text-md font-semibold mb-3">{{ 'Edit Rule' if rule else 'New Rule' }}</h4>
   <form @submit.prevent="submitRule()">
     <!-- Name -->
@@ -29,7 +26,7 @@
     <div class="mb-3">
       <label class="block text-sm font-medium mb-1">Condition (optional)</label>
       <div class="flex gap-2">
-        <input type="text" x-model="form.condition_path" placeholder="payload.temperature"
+        <input type="text" x-model="form.condition_path" placeholder="temperature or sensors.temp"
                class="flex-1 rounded bg-gray-700 border-gray-600 text-white text-sm p-2">
         <select x-model="form.condition_op"
                 class="rounded bg-gray-700 border-gray-600 text-white text-sm p-2">
@@ -63,32 +60,36 @@
       <!-- Publish fields -->
       <div x-show="form.action_type === 'publish'" class="space-y-2">
         <input type="text" x-model="form.action_topic" placeholder="alerts/high-temp"
+               :required="form.action_type === 'publish'"
                class="block w-full rounded bg-gray-700 border-gray-600 text-white text-sm p-2">
         <textarea x-model="form.action_payload" placeholder='{"alert": "temperature exceeded"}'
                   class="block w-full rounded bg-gray-700 border-gray-600 text-white text-sm p-2" rows="2"></textarea>
       </div>
       <!-- Telegram fields -->
       <div x-show="form.action_type === 'telegram'" class="space-y-2">
-        <input type="text" x-model="form.action_bot_token" placeholder="Bot token (from @BotFather)" required
+        <input type="text" x-model="form.action_bot_token" placeholder="Bot token (from @BotFather)"
+               :required="form.action_type === 'telegram'"
                class="block w-full rounded bg-gray-700 border-gray-600 text-white text-sm p-2">
-        <input type="text" x-model="form.action_chat_id" placeholder="Chat ID (e.g. 123456789)" required
+        <input type="text" x-model="form.action_chat_id" placeholder="Chat ID (e.g. 123456789)"
+               :required="form.action_type === 'telegram'"
                class="block w-full rounded bg-gray-700 border-gray-600 text-white text-sm p-2">
         <details class="text-sm">
           <summary class="text-gray-400 cursor-pointer hover:text-gray-300">Custom message template (optional — has a good default)</summary>
           <textarea x-model="form.action_message_template"
-                    placeholder="Leave blank for default. Variables: {{topic}}, {{payload}}, {{rule_name}}, {{timestamp}}"
+                    placeholder="{% raw %}Leave blank for default. Variables: {{topic}}, {{payload}}, {{rule_name}}, {{timestamp}}{% endraw %}"
                     class="block w-full rounded bg-gray-700 border-gray-600 text-white text-sm p-2 mt-2" rows="3"></textarea>
           <span class="text-xs text-gray-500">Supports Markdown formatting</span>
         </details>
       </div>
       <!-- Slack fields -->
       <div x-show="form.action_type === 'slack'" class="space-y-2">
-        <input type="text" x-model="form.action_slack_url" placeholder="https://hooks.slack.com/services/T.../B.../xxx" required
+        <input type="text" x-model="form.action_slack_url" placeholder="https://hooks.slack.com/services/T.../B.../xxx"
+               :required="form.action_type === 'slack'"
                class="block w-full rounded bg-gray-700 border-gray-600 text-white text-sm p-2">
         <details class="text-sm">
           <summary class="text-gray-400 cursor-pointer hover:text-gray-300">Custom message template (optional — has a good default)</summary>
           <textarea x-model="form.action_message_template"
-                    placeholder="Leave blank for default. Variables: {{topic}}, {{payload}}, {{rule_name}}, {{timestamp}}"
+                    placeholder="{% raw %}Leave blank for default. Variables: {{topic}}, {{payload}}, {{rule_name}}, {{timestamp}}{% endraw %}"
                     class="block w-full rounded bg-gray-700 border-gray-600 text-white text-sm p-2 mt-2" rows="3"></textarea>
           <span class="text-xs text-gray-500">Uses Slack mrkdwn formatting</span>
         </details>
@@ -96,8 +97,9 @@
       <!-- Webhook fields -->
       <div x-show="form.action_type === 'webhook'" class="space-y-2">
         <input type="text" x-model="form.action_url" placeholder="https://hooks.example.com/notify"
+               :required="form.action_type === 'webhook'"
                class="block w-full rounded bg-gray-700 border-gray-600 text-white text-sm p-2">
-        <textarea x-model="form.action_template" placeholder="Optional: payload template with {{topic}}, {{payload}}"
+        <textarea x-model="form.action_template" placeholder="{% raw %}Optional: payload template with {{topic}}, {{payload}}{% endraw %}"
                   class="block w-full rounded bg-gray-700 border-gray-600 text-white text-sm p-2" rows="2"></textarea>
       </div>
       <!-- Log fields -->

@@ -8,6 +8,7 @@ from flask import Blueprint, request
 from flask_login import login_required
 import logging
 
+from mqttui.extensions import limiter
 from mqttui.helpers import api_success, api_error
 from mqttui.analytics import get_analytics
 
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 @analytics_bp.route('/topics')
 @login_required
+@limiter.exempt
 def get_topics():
     """Get top-N topic analytics sorted by message rate.
 
@@ -27,11 +29,11 @@ def get_topics():
     Returns:
         JSON envelope with topics array and window_seconds.
     """
-    limit = request.args.get('limit', 20, type=int)
-    window = request.args.get('window', 60, type=int)
+    limit = max(1, min(request.args.get('limit', 20, type=int), 200))
+    window = max(1, request.args.get('window', 60, type=int))
 
     analytics = get_analytics()
-    topics = analytics.get_all_stats(limit=limit)
+    topics = analytics.get_all_stats(limit=limit, window=window)
 
     return api_success({
         "topics": topics,
@@ -41,6 +43,7 @@ def get_topics():
 
 @analytics_bp.route('/topics/<path:topic>')
 @login_required
+@limiter.exempt
 def get_topic(topic):
     """Get analytics for a single topic.
 

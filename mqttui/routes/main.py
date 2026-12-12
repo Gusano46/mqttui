@@ -53,6 +53,7 @@ def send_static(path):
 
 @bp.route('/partials/alerts')
 @login_required
+@limiter.exempt
 def alerts_list_partial():
     """Return HTML partial of alert history with pagination and filters."""
     from mqttui.rules.models import AlertHistory, Rule
@@ -89,6 +90,7 @@ def alerts_list_partial():
 
 @bp.route('/partials/rules')
 @login_required
+@limiter.exempt
 def rules_list_partial():
     """Return HTML partial of all rules for htmx swap."""
     from mqttui.rules.models import Rule
@@ -152,6 +154,7 @@ def rule_toggle_partial(rule_id):
 
 @bp.route('/partials/analytics')
 @login_required
+@limiter.exempt
 def analytics_partial():
     """Return HTML partial for analytics dashboard widget."""
     return render_template('partials/analytics.html')

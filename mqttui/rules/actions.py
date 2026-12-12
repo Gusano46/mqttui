@@ -80,6 +80,7 @@ def _execute_log(action_dict, context):
     """Create an AlertHistory record in the database."""
     from mqttui.rules.models import AlertHistory
     from mqttui.extensions import sa
+    from mqttui.events import alert_triggered
 
     message = action_dict.get(
         'message',
@@ -96,6 +97,12 @@ def _execute_log(action_dict, context):
     )
     sa.session.add(record)
     sa.session.commit()
+    alert_triggered.send(
+        'log',
+        alert_id=record.id,
+        rule_id=context['rule_id'],
+        message=message,
+    )
     return {"success": True, "detail": "Alert logged"}
 
 
@@ -133,8 +140,10 @@ def _execute_webhook(action_dict, context):
     url = action_dict.get('url', '')
     payload_template = action_dict.get('payload_template')
 
-    # Build payload
-    if payload_template:
+    # Build payload (accept pre-built dict from Telegram/Slack to avoid double substitution)
+    if isinstance(action_dict.get('payload_dict'), dict):
+        payload_json = action_dict['payload_dict']
+    elif payload_template:
         payload_json = _build_webhook_payload(payload_template, context)
     else:
         payload_json = _build_default_payload(context)
@@ -327,10 +336,10 @@ def _execute_telegram(action_dict, context):
     message = _substitute_template(template, context)
 
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload_template = json.dumps({"chat_id": chat_id, "text": message, "parse_mode": "Markdown"})
+    payload_dict = {"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}
 
     # Delegate to webhook with full cooldown + retry + alert logging
-    return _execute_webhook({'url': url, 'payload_template': payload_template}, context)
+    return _execute_webhook({'url': url, 'payload_dict': payload_dict}, context)
 
 
 def _execute_slack(action_dict, context):
@@ -347,9 +356,9 @@ def _execute_slack(action_dict, context):
         return {"success": False, "detail": "Slack requires webhook_url"}
 
     message = _substitute_template(template, context)
-    payload_template = json.dumps({"text": message})
+    payload_dict = {"text": message}
 
-    return _execute_webhook({'url': webhook_url, 'payload_template': payload_template}, context)
+    return _execute_webhook({'url': webhook_url, 'payload_dict': payload_dict}, context)
 
 
 def _substitute_template(template, context):

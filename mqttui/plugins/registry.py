@@ -21,6 +21,11 @@ class PluginRegistry:
         self.app = app
         self.pm = pluggy.PluginManager(PROJECT_NAME)
         self.pm.add_hookspecs(MQTTUIPlugin)
+        self._enabled_cache: list | None = None
+
+    def invalidate_cache(self):
+        """Clear cached enabled plugins list."""
+        self._enabled_cache = None
 
     def discover(self) -> list[dict]:
         """Scan importlib.metadata entry_points for 'mqttui.plugins' group.
@@ -68,6 +73,7 @@ class PluginRegistry:
                 sa.session.commit()
                 discovered.append(existing.to_dict())
 
+        self.invalidate_cache()
         return discovered
 
     def list_plugins(self) -> list[dict]:
@@ -75,8 +81,15 @@ class PluginRegistry:
         return [pc.to_dict() for pc in PluginConfig.query.all()]
 
     def get_enabled_plugins(self) -> list[PluginConfig]:
-        """Return only plugins with enabled=True."""
-        return PluginConfig.query.filter_by(enabled=True).all()
+        """Return only plugins with enabled=True (cached to avoid per-message SQLite queries)."""
+        if self._enabled_cache is None:
+            rows = PluginConfig.query.filter_by(enabled=True).all()
+            # Keep lightweight detached objects with needed attributes
+            self._enabled_cache = [
+                _EnabledPluginRef(name=r.name, entry_point=r.entry_point)
+                for r in rows
+            ]
+        return list(self._enabled_cache)
 
     def enable(self, name: str) -> bool:
         """Enable a plugin by name. Returns False if not found."""
@@ -85,6 +98,7 @@ class PluginRegistry:
             return False
         pc.enabled = True
         sa.session.commit()
+        self.invalidate_cache()
         logger.info("Plugin enabled", name=name)
         return True
 
@@ -95,8 +109,19 @@ class PluginRegistry:
             return False
         pc.enabled = False
         sa.session.commit()
+        self.invalidate_cache()
         logger.info("Plugin disabled", name=name)
         return True
+
+
+class _EnabledPluginRef:
+    """Lightweight detached reference for cached enabled plugins."""
+    __slots__ = ('name', 'entry_point', 'enabled')
+
+    def __init__(self, name: str, entry_point: str):
+        self.name = name
+        self.entry_point = entry_point
+        self.enabled = True
 
 
 # Module-level singleton

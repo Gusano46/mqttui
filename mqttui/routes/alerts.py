@@ -6,7 +6,7 @@ All endpoints require authentication via @login_required.
 from flask import Blueprint, request
 from flask_login import login_required
 
-from mqttui.extensions import sa
+from mqttui.extensions import sa, limiter
 from mqttui.helpers import api_success, api_error
 from mqttui.rules.models import AlertHistory
 
@@ -15,6 +15,7 @@ alerts_bp = Blueprint('alerts', __name__, url_prefix='/api/v1/alerts')
 
 @alerts_bp.route('/')
 @login_required
+@limiter.exempt
 def list_alerts():
     """List alert history with pagination and optional filters.
 
